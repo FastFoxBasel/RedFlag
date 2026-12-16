@@ -1,0 +1,22 @@
+# Python & virtual environments
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Raw & processed data (too large for Git)
+data/raw/*
+data/processed/*
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+
+# Model artifacts (unless intentionally tracked)
+artifacts/
+
+# Jupyter & OS clutter
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
+
+# Personal MD files
+personal files/
