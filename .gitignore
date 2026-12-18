@@ -20,3 +20,7 @@ Thumbs.db
 
 # Personal MD files
 personal files/
+
+# Vscode stuff
+.vscode/
+.env/
