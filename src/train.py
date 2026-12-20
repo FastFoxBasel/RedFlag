@@ -1,7 +1,7 @@
 import lightgbm as lgb  # Gradient boosting framework for Phase 3B model
 # Cross-platform file path handling (avoids Windows backslash issues)
 from pathlib import Path
-# DuckDB is a fast, in-process SQL engine for analytics on Parquet/CSV/Arrow
+# Standard-library JSON serializer for writing artifacts/metadata.json
 import json 
 # Joblib is a fast, efficient way to save/load Python objects (like trained models)
 import joblib
@@ -22,7 +22,7 @@ from sklearn.pipeline import Pipeline
 # OneHotEncoder turns text categories into 0/1 columns; StandardScaler normalizes numeric scales
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-DATA_DIR = Path("data/processed")    
+DATA_DIR = Path("data/processed")                                         # Folder holding processed train/val/test Parquet files
 ARTIFACTS_DIR = Path("artifacts")                                         # Folder containing trained models and other artifacts
 TARGET = "is_fraud"                                                       # Binary target column (1 = fraud, 0 = legitimate)
 
@@ -112,114 +112,127 @@ def train_baseline(train_df: pd.DataFrame, val_df: pd.DataFrame) -> None:
     val_prob = model.predict_proba(val_df[ALL_FEATURES])[:, 1]            # Predict probability of class 1 (fraud) on validation rows
     evaluate_predictions("LogReg Baseline (val)", val_df, val_prob, threshold=0.5) # Score baseline on validation set
 
+# ==============================================================================
+# LightGBM Data Preparation
+# Reuses a train-only categorical vocabulary across val/test so integer codes align.
+# ==============================================================================
 def prepare_lgb_data(
-    df: pd.DataFrame,
-    cat_dtypes: dict[str, pd.CategoricalDtype] | None = None,
+    df: pd.DataFrame,                                                     # Input split DataFrame (train, val, or test)
+    cat_dtypes: dict[str, pd.CategoricalDtype] | None = None,             # Saved train-only category mappings (None when fitting on train)
 ) -> tuple[pd.DataFrame, dict[str, pd.CategoricalDtype]]:
     """Cast categorical columns using a consistent train-only vocabulary."""
-    X = df[ALL_FEATURES].copy()
-    if cat_dtypes is None:
+    X = df[ALL_FEATURES].copy()                                           # Copy the 15 model features to avoid mutating the caller's DataFrame
+    if cat_dtypes is None:                                                # First call (train split): learn the category vocabulary strictly on train
         cat_dtypes = {
-            col: pd.CategoricalDtype(categories=X[col].dropna().unique())
+            col: pd.CategoricalDtype(categories=X[col].dropna().unique()) # Fixed ordered list of training categories for this column
             for col in CATEGORICAL_FEATURES
         }
-    for col, dtype in cat_dtypes.items():
-        X[col] = X[col].astype(dtype)
-    return X, cat_dtypes
+    for col, dtype in cat_dtypes.items():                                 # Apply the exact same category mapping to every split
+        X[col] = X[col].astype(dtype)                                     # Unseen val/test categories automatically become NaN instead of shifting IDs
+    return X, cat_dtypes                                                  # Return formatted feature matrix and fitted category dtypes
 
 
+# ==============================================================================
+# LightGBM Model Training
+# Trains gradient-boosted trees with early stopping on validation PR-AUC.
+# ==============================================================================
 def train_lightgbm(train_df: pd.DataFrame, val_df: pd.DataFrame) -> tuple[lgb.LGBMClassifier, dict, np.ndarray]:
-    X_train, cat_dtypes = prepare_lgb_data(train_df)
-    X_val, _ = prepare_lgb_data(val_df, cat_dtypes=cat_dtypes)
-    y_train, y_val = train_df[TARGET], val_df[TARGET]
+    X_train, cat_dtypes = prepare_lgb_data(train_df)                      # Build train feature matrix and fit train-only category vocabulary
+    X_val, _ = prepare_lgb_data(val_df, cat_dtypes=cat_dtypes)            # Format val with train's exact category vocabulary (no leakage)
+    y_train, y_val = train_df[TARGET], val_df[TARGET]                     # Separate binary target series for train and val
 
-    # TODO 3: Create `model = lgb.LGBMClassifier(...)` with:
-    #   n_estimators=1500, learning_rate=0.05, num_leaves=63,
-    #   subsample_for_bin=200_000, colsample_bytree=0.8, subsample=0.8,
-    #   random_state=42, n_jobs=-1
+    # Configure LightGBM classifier for tabular fraud detection
     model = lgb.LGBMClassifier(
-        n_estimators=1500,
-        learning_rate=0.05,
-        num_leaves=63,
-        subsample_for_bin=200_000,
-        colsample_bytree=0.8,
-        subsample=0.8,
-        random_state=42,
-        n_jobs=-1
+        n_estimators=1500,                                                # High tree cap; early stopping picks the actual best round
+        learning_rate=0.05,                                               # Smaller step size for smoother, better-generalizing boosting
+        num_leaves=63,                                                    # Max leaves per tree (captures rich feature interactions)
+        subsample_for_bin=200_000,                                        # Row sample size used when constructing histogram bins
+        colsample_bytree=0.8,                                             # Use 80% of features per tree to reduce overfitting
+        subsample=0.8,                                                    # Use 80% of rows per boosting round (bagging)
+        random_state=42,                                                  # Fixed seed for reproducible results
+        n_jobs=-1                                                         # Use all available CPU cores
     )
 
     print("\nTraining LightGBM with early stopping on val PR-AUC...")
     model.fit(
         X_train,
         y_train,
-        eval_set=[(X_val, y_val)],
-        eval_metric="average_precision",
-        callbacks=[lgb.early_stopping(stopping_rounds=50, verbose=False)],
+        eval_set=[(X_val, y_val)],                                        # Monitor out-of-sample validation performance each round
+        eval_metric="average_precision",                                  # Track PR-AUC (best ranking metric for rare fraud)
+        callbacks=[lgb.early_stopping(stopping_rounds=50, verbose=False)], # Stop if val PR-AUC doesn't improve for 50 consecutive rounds
     )
-    print(f"Best iteration: {model.best_iteration_}")
-    val_prob = model.predict_proba(X_val)[:, 1]
-    evaluate_predictions("LightGBM (val)", val_df, val_prob, threshold=0.5)
-    return model, cat_dtypes, val_prob
+    print(f"Best iteration: {model.best_iteration_}")                     # Report the winning tree count chosen by early stopping
+    val_prob = model.predict_proba(X_val)[:, 1]                           # Predicted fraud probabilities on validation rows
+    evaluate_predictions("LightGBM (val)", val_df, val_prob, threshold=0.5) # Print validation benchmark at default 0.50 cutoff
+    return model, cat_dtypes, val_prob                                    # Return trained model, category vocab, and val probabilities
 
 
-
+# ==============================================================================
+# Cost-Sensitive Threshold Tuning
+# Finds the probability cutoff on validation that minimizes expected dollar loss.
+# ==============================================================================
 def find_optimal_threshold(val_df: pd.DataFrame, val_prob: np.ndarray) -> tuple[float, float]:
     """Sweep thresholds on validation set to minimize total expected dollar loss."""
-    y_true = val_df[TARGET].to_numpy()
-    amt = val_df["amt"].to_numpy()
+    y_true = val_df[TARGET].to_numpy()                                    # Ground-truth validation labels
+    amt = val_df["amt"].to_numpy()                                        # Validation transaction dollar amounts
 
-    thresholds = np.linspace(0.01, 0.99, 99)
+    thresholds = np.linspace(0.01, 0.99, 99)                              # Candidate cutoffs: 0.01, 0.02, ..., 0.99
 
-    losses = [compute_dollar_loss(y_true, val_prob, amt, threshold=t) for t in thresholds]
-    best_idx = int(np.argmin(losses))
-    return (float(thresholds[best_idx]), float(losses[best_idx]))
+    losses = [compute_dollar_loss(y_true, val_prob, amt, threshold=t) for t in thresholds] # Compute dollar loss at each cutoff
+    best_idx = int(np.argmin(losses))                                     # Index of the threshold with the lowest validation dollar loss
+    return (float(thresholds[best_idx]), float(losses[best_idx]))         # Return (best_threshold, lowest_val_loss)
 
 
+# ==============================================================================
+# Artifact Persistence
+# Saves the model and JSON metadata so SHAP and FastAPI match training exactly.
+# ==============================================================================
 def save_artifacts(
-    model: lgb.LGBMClassifier,
-    cat_dtypes: dict[str, pd.CategoricalDtype],
-    best_threshold: float,
+    model: lgb.LGBMClassifier,                                            # Trained LightGBM classifier to serialize
+    cat_dtypes: dict[str, pd.CategoricalDtype],                           # Exact training category mappings
+    best_threshold: float,                                                # Cost-optimal decision threshold tuned on val
 ) -> None:
     """Save trained model + JSON metadata so SHAP (Phase 4) and FastAPI (Phase 5) stay in sync."""
-    ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
-    joblib.dump(model, ARTIFACTS_DIR / "lgbm_model.joblib")
+    ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)                      # Ensure artifacts/ directory exists
+    joblib.dump(model, ARTIFACTS_DIR / "lgbm_model.joblib")               # Save trained model binary with joblib
 
+    # Store contract metadata so inference reproduces exact feature order, vocab, and threshold
     metadata = {
-        "best_threshold": best_threshold,
-        "numeric_features": NUMERIC_FEATURES,
-        "categorical_features": CATEGORICAL_FEATURES,
-        "cat_categories": {col: dtype.categories.tolist() for col, dtype in cat_dtypes.items()},
-        "fn_fee": FN_FEE,
-        "fp_cost": FP_COST,
+        "best_threshold": best_threshold,                                 # Decision cutoff tuned on validation dollar loss
+        "numeric_features": NUMERIC_FEATURES,                             # Exact ordered list of 12 numeric features
+        "categorical_features": CATEGORICAL_FEATURES,                     # Exact ordered list of 3 categorical features
+        "cat_categories": {col: dtype.categories.tolist() for col, dtype in cat_dtypes.items()}, # JSON-safe category vocab lists
+        "fn_fee": FN_FEE,                                                 # Chargeback/ops fee used in cost evaluation
+        "fp_cost": FP_COST,                                               # False-alarm friction cost used in cost evaluation
     }
-    (ARTIFACTS_DIR / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    (ARTIFACTS_DIR / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8") # Write pretty-printed JSON metadata
     print(f"\nSaved model and metadata to {ARTIFACTS_DIR}/")
 
 
 # ==============================================================================
 # Entrypoint
-# Loads Parquet splits and runs baseline training + validation evaluation.
+# Loads Parquet splits, compares LogReg vs LightGBM, tunes threshold, saves artifacts.
 # ==============================================================================
 def main() -> None:
-    train_df = pd.read_parquet(DATA_DIR / "train.parquet")
-    val_df = pd.read_parquet(DATA_DIR / "val.parquet")
-    train_baseline(train_df, val_df)
+    train_df = pd.read_parquet(DATA_DIR / "train.parquet")                # Load training split (2019-01 to 2020-02)
+    val_df = pd.read_parquet(DATA_DIR / "val.parquet")                    # Load validation split (2020-03 to 2020-06-21)
+    train_baseline(train_df, val_df)                                      # Run simple Logistic Regression baseline for comparison
 
-    model, cat_dtypes, val_prob = train_lightgbm(train_df, val_df)
+    model, cat_dtypes, val_prob = train_lightgbm(train_df, val_df)        # Train LightGBM with early stopping on val PR-AUC
 
-    # Tune decision threshold strictly on validation set
+    # Tune decision threshold strictly on validation set (never peek at test!)
     best_threshold, _ = find_optimal_threshold(val_df, val_prob)
     print(f"\nOptimal validation threshold: {best_threshold:.2f}")
     evaluate_predictions("LightGBM (val, tuned)", val_df, val_prob, threshold=best_threshold)
 
-    # Final untouched holdout evaluation on test.parquet
-    test_df = pd.read_parquet(DATA_DIR / "test.parquet")
-    X_test, _ = prepare_lgb_data(test_df, cat_dtypes=cat_dtypes)
-    test_prob = model.predict_proba(X_test)[:, 1]
-    evaluate_predictions("LightGBM (test @ 0.50)", test_df, test_prob, threshold=0.50)
-    evaluate_predictions("LightGBM (test, tuned)", test_df, test_prob, threshold=best_threshold)
+    # Final untouched holdout evaluation on test.parquet (2020-06-21 to 2020-12-31)
+    test_df = pd.read_parquet(DATA_DIR / "test.parquet")                  # Load untouched future test split
+    X_test, _ = prepare_lgb_data(test_df, cat_dtypes=cat_dtypes)          # Format test with train-only category vocabulary
+    test_prob = model.predict_proba(X_test)[:, 1]                         # Generate fraud probabilities on test rows
+    evaluate_predictions("LightGBM (test @ 0.50)", test_df, test_prob, threshold=0.50) # Report test metrics at default cutoff
+    evaluate_predictions("LightGBM (test, tuned)", test_df, test_prob, threshold=best_threshold) # Report test metrics at val-tuned cutoff
 
-    save_artifacts(model, cat_dtypes, best_threshold)                           # Run baseline training and evaluation
+    save_artifacts(model, cat_dtypes, best_threshold)                     # Persist trained model and metadata for SHAP + FastAPI
 
 
 if __name__ == "__main__":                                                # Only run main() when executed directly (`python -m src.train`)
