@@ -1,0 +1,29 @@
+# Python envs & caches (Windows .venv is useless/harmful in a Linux image)
+.venv/
+__pycache__/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+
+# VCS & editor (history, local git config, and secrets don't belong in images)
+.git/
+.gitignore
+.vscode/
+.env
+
+# Data & dev-only code (training data and notebooks aren't needed at serving time)
+data/
+notebooks/
+tests/
+sql/
+.ipynb_checkpoints/
+
+# Private notes
+personal files/
+
+# Docs/OS clutter
+*.md
+Thumbs.db
+.DS_Store
+
+# NOTE: artifacts/ intentionally NOT ignored -> model ships in the image
