@@ -2,10 +2,36 @@
 
 ![Python 3.12](https://img.shields.io/badge/python-3.12-blue)
 ![FastAPI](https://img.shields.io/badge/FastAPI-serving-009688)
+![LightGBM](https://img.shields.io/badge/LightGBM-PR--AUC%200.958-2e7d32)
+![Docker](https://img.shields.io/badge/Docker-ready-2496ed)
 
-An end-to-end tabular ML and serving pipeline for credit card fraud detection built on the Sparkov dataset: **DuckDB SQL features → LightGBM → cost-tuned threshold → SHAP reason codes → FastAPI → Docker**.
+**RedFlag scores incoming credit card transactions in real time under asymmetric financial cost (`amt + $25` per missed fraud vs. `$10` per false decline) using leak-free DuckDB temporal features, a cost-tuned LightGBM classifier, and per-transaction SHAP reason codes served via FastAPI and Docker.**
 
 > **Headline result:** On the untouched chronological test set (`555,719` transactions), the validation-tuned LightGBM model reduces fraud losses by **97.5%** (**$30,219** vs. **$1,186,950** for doing nothing) — saving **$44,356** more than using the default `0.50` threshold.
+
+![RedFlag 3D Heist Game + Live FastAPI/SHAP Demo](docs/demo.gif)
+
+*Live walkthrough of the integrated **RedFlag 3D** game (`game/`) — Title → 3rd-person city → 1st-person street view → FastAPI Swagger UI (`/docs`). Every in-game store swipe calls `POST /predict` against the live LightGBM + SHAP model.*
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Offline["Offline Training Pipeline"]
+        A["Raw CSVs (Sparkov)"] --> B["DuckDB SQL (3 CTEs)"]
+        B --> C["Parquet Splits (train / val / test)"]
+        C --> D["LightGBM + Cost Threshold Tuning"]
+        D --> E["Artifacts (lgbm_model.joblib, metadata.json)"]
+    end
+
+    subgraph Online["Online Serving & Interactive Demo"]
+        E --> F["FastAPI (/health, /predict + SHAP)"]
+        F --> G["Docker Image (redflag-api)"]
+        F --> H["3D Heist Game (game/ -> game/dist)"]
+    end
+```
 
 ---
 
@@ -22,17 +48,21 @@ Because a missed fraud typically costs an order of magnitude more than a false r
 
 ---
 
-## Architecture
+## Evaluation & Metrics
 
-```mermaid
-flowchart LR
-    A["Raw CSVs (Sparkov)"] --> B["DuckDB SQL (3 CTEs)"]
-    B --> C["Parquet Splits (train / val / test)"]
-    C --> D["LightGBM + Threshold Tuning"]
-    D --> E["Artifacts (lgbm_model.joblib, metadata.json)"]
-    E --> F["FastAPI (/health, /predict + SHAP)"]
-    F --> G["Docker Image (redflag-api)"]
-```
+| Model | Split | PR-AUC | ROC-AUC | Threshold | Fraud Loss | Saved vs. Do-Nothing |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| Logistic Regression baseline | val | 0.4291 | 0.9817 | 0.50 | $158,076 | 82.3% |
+| LightGBM (`best_iter=340`) | val | 0.9766 | 0.9996 | 0.50 | $53,314 | 94.0% |
+| **LightGBM (`best_iter=340`)** | **val** | **0.9766** | **0.9996** | **0.02 (tuned)** | **$14,584** | **98.4%** |
+| LightGBM (`best_iter=340`) | test | 0.9576 | 0.9986 | 0.50 | $74,575 | 93.7% |
+| **LightGBM (`best_iter=340`)** | **test** | **0.9576** | **0.9986** | **0.02 (val-tuned)** | **$30,219** | **97.5%** |
+
+*Do-nothing baseline loss: **$893,895** on `val`, **$1,186,950** on `test`.*
+
+- Early stopping selected `best_iter = 340` on `val`.
+- The decision threshold (`0.02`) was tuned on **`val` only**; the `test` set remained untouched until final reporting.
+- Moving from `0.50` → `0.02` saves an extra **$44,356** on `test` because a missed fraud (`amt + $25`) costs much more than a false decline (`$10`).
 
 ---
 
@@ -87,24 +117,6 @@ Random splits leak future card behavior into training and inflate offline metric
 
 ---
 
-## Results
-
-| Model | Split | PR-AUC | ROC-AUC | Threshold | Fraud Loss | Saved vs. Do-Nothing |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| Logistic Regression baseline | val | 0.4291 | 0.9817 | 0.50 | $158,076 | 82.3% |
-| LightGBM (`best_iter=340`) | val | 0.9766 | 0.9996 | 0.50 | $53,314 | 94.0% |
-| **LightGBM (`best_iter=340`)** | **val** | **0.9766** | **0.9996** | **0.02 (tuned)** | **$14,584** | **98.4%** |
-| LightGBM (`best_iter=340`) | test | 0.9576 | 0.9986 | 0.50 | $74,575 | 93.7% |
-| **LightGBM (`best_iter=340`)** | **test** | **0.9576** | **0.9986** | **0.02 (val-tuned)** | **$30,219** | **97.5%** |
-
-*Do-nothing baseline loss: **$893,895** on `val`, **$1,186,950** on `test`.*
-
-- Early stopping selected `best_iter = 340` on `val`.
-- The decision threshold (`0.02`) was tuned on **`val` only**; the `test` set remained untouched until final reporting.
-- Moving from `0.50` → `0.02` saves an extra **$44,356** on `test` because a missed fraud (`amt + $25`) costs much more than a false decline (`$10`).
-
----
-
 ## Explainability (SHAP)
 
 Global `mean(|SHAP|)` feature importance on a validation sample confirms the model relies on sensible behavioral and transaction signals:
@@ -123,6 +135,51 @@ High spend amounts, 24-hour spending spikes, merchant/category risk, late-night 
 
 ---
 
+## Clean-Clone Quickstart (Docker & Local)
+
+### 1. Clean-Clone → Docker Run (API Only)
+
+`artifacts/` is gitignored to keep the repo lightweight, so train locally once after downloading the Sparkov CSVs into `data/raw/`, then build and run the container:
+
+```bash
+git clone https://github.com/FastFoxBasel/RedFlag.git
+cd RedFlag
+uv sync
+# Place Kaggle fraudTrain.csv and fraudTest.csv into data/raw/
+uv run python -m src.features && uv run python -m src.train
+docker build -t redflag-api . && docker run -d --name redflag -p 8000:8000 redflag-api
+```
+
+Verify with `http://localhost:8000/health` or explore Swagger UI at `http://localhost:8000/docs`. Stop and clean up with `docker stop redflag && docker rm redflag`.
+
+*(On Windows PowerShell 5.1, replace `&&` with `;`.)*
+
+### 2. Run Locally with the Interactive 3D Game
+
+Build the React + Three.js frontend once, then serve **both** the API and the game on `http://localhost:8000/`:
+
+```powershell
+# Terminal / setup (one-time frontend build)
+Set-Location game; npm install; npm run build; Set-Location ..
+
+# Serve API + 3D game together on :8000
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+Open **http://localhost:8000/** to play **RedFlag 3D** (powered live by `/predict`; falls back gracefully to a calibrated JS mirror if the API is offline).
+
+### 3. Run Automated Tests
+
+```bash
+uv run pytest -v
+```
+
+Runs **6 automated tests**:
+- Data pipeline tests (`tests/test_features.py`): Parquet existence, strict `trans_ts` temporal ordering, schema/leakage/NULL checks.
+- API tests (`tests/test_api.py`): `GET /health`, valid cold-start `POST /predict`, and HTTP `422` validation rejection.
+
+---
+
 ## API
 
 Interactive OpenAPI / Swagger documentation is auto-generated at **`http://localhost:8000/docs`**. Invalid inputs (e.g., negative `amt` or `tx_hour > 23`) are rejected automatically by Pydantic with **HTTP `422`** before reaching the model.
@@ -134,7 +191,6 @@ Interactive OpenAPI / Swagger documentation is auto-generated at **`http://local
 
 ### Example Request (`POST /predict` — Cold-Start Card)
 
-**Bash / `curl.exe`:**
 ```bash
 curl.exe -X POST http://localhost:8000/predict \
   -H "Content-Type: application/json" \
@@ -155,18 +211,6 @@ curl.exe -X POST http://localhost:8000/predict \
     "merchant": "fraud_Rippin, Kub and Mann",
     "gender": "M"
   }'
-```
-
-**PowerShell:**
-```powershell
-$body = @{
-  amt = 250.0; city_pop = 45000; tx_hour = 23; tx_dayofweek = 5; is_late_night = 1
-  age_years = 34; dist_home_merch_km = 12.5; txn_count_24h = 0; amt_sum_24h = 0.0
-  secs_since_last_txn = $null; avg_amt_30d = $null; amt_to_avg_30d_ratio = $null
-  category = "grocery_pos"; merchant = "fraud_Rippin, Kub and Mann"; gender = "M"
-} | ConvertTo-Json
-
-Invoke-RestMethod -Method Post -Uri http://localhost:8000/predict -ContentType "application/json" -Body $body | ConvertTo-Json -Depth 5
 ```
 
 ### Example Response (From Running Docker Container)
@@ -201,46 +245,14 @@ Invoke-RestMethod -Method Post -Uri http://localhost:8000/predict -ContentType "
 
 ---
 
-## Quickstart
+## Known Failure Modes & Limitations
 
-### Run Locally (with `uv`)
-
-1. Install dependencies:
-   ```bash
-   uv sync
-   ```
-2. Download the Sparkov CSVs from Kaggle into `data/raw/fraudTrain.csv` and `data/raw/fraudTest.csv`.
-3. Build leak-free features, train the model, and run the optional SHAP audit:
-   ```bash
-   uv run python -m src.features   # Runs sql/build_features.sql -> data/processed/{train,val,test}.parquet
-   uv run python -m src.train      # Writes artifacts/lgbm_model.joblib + artifacts/metadata.json
-   uv run python -m src.explain    # Optional global + local SHAP audit
-   ```
-4. Start the API:
-   ```bash
-   uv run uvicorn app.main:app --reload
-   ```
-
-### Run with Docker
-
-> **Prerequisite:** Because `artifacts/` is gitignored, run the local training step above first so `artifacts/lgbm_model.joblib` and `artifacts/metadata.json` exist before building the image.
-
-```bash
-docker build -t redflag-api .
-docker run -d --name redflag -p 8000:8000 redflag-api
-```
-
-Verify with `http://localhost:8000/health` or explore `http://localhost:8000/docs`. Stop and clean up with `docker stop redflag` and `docker rm redflag`.
-
-### Run Tests
-
-```bash
-uv run pytest -v
-```
-
-Runs **6 automated tests**:
-- Data pipeline tests (`tests/test_features.py`): Parquet existence, strict `trans_ts` temporal ordering, schema/leakage/NULL checks.
-- API tests (`tests/test_api.py`): `GET /health`, valid cold-start `POST /predict`, and HTTP `422` validation rejection.
+- **Synthetic dataset quirks:** Sparkov exhibits sharp synthetic decision boundaries (e.g., `grocery_pos` fraud probability spikes abruptly above `~$270` even during daytime, and merchant names carry `fraud_` prefixes). Absolute thresholds will not transfer directly to real bank traffic without retraining on real chargebacks.
+- **Cold-start & unseen-category sensitivity:** Brand-new cards (`avg_amt_30d = null`) receive conservative, higher fraud scores on medium/large purchases; unseen `merchant` strings map to `NaN` in LightGBM's train-only `CategoricalDtype`.
+- **Caller-supplied rolling features:** `txn_count_24h`, `amt_sum_24h`, `secs_since_last_txn`, and `avg_amt_30d` are passed in by the API client rather than read from an online feature store (e.g., Redis/Feast). Any mismatch between client-side aggregation and `sql/build_features.sql` causes training-serving skew.
+- **Low-threshold false positives (`0.02`):** Minimizing dollar loss under `amt + $25` FN vs. `$10` FP intentionally increases friction on legitimate late-night, high-ticket, or sudden-burst transactions.
+- **Concept drift & delayed labels:** Chargebacks arrive days or weeks after authorization. Without automated drift monitoring (e.g., Evidently) or scheduled retraining, performance will degrade over time.
+- **Gitignored artifacts on clean clone:** `artifacts/lgbm_model.joblib` and `artifacts/metadata.json` are not checked into Git, so `docker build` requires running `src.features` and `src.train` first.
 
 ---
 
@@ -249,7 +261,7 @@ Runs **6 automated tests**:
 ```text
 RedFlag/
 ├── app/
-│   ├── main.py              # FastAPI app, lifespan artifact loader, /health & /predict
+│   ├── main.py              # FastAPI app, CORS, lifespan loader, /health, /predict & static game mount
 │   └── schemas.py           # Pydantic request/response contracts
 ├── src/
 │   ├── features.py          # Executes DuckDB SQL pipeline -> Parquet splits
@@ -257,6 +269,9 @@ RedFlag/
 │   └── explain.py           # Shared format_features(), SHAP audit & reason codes
 ├── sql/
 │   └── build_features.sql   # 3-CTE leak-free temporal feature engineering SQL
+├── game/                    # Interactive React + Three.js 3D heist game calling live /predict
+├── docs/
+│   └── demo.gif             # Animated demo of RedFlag 3D + Swagger UI
 ├── notebooks/
 │   └── 01_eda.ipynb         # DuckDB exploratory data analysis
 ├── tests/
@@ -272,21 +287,10 @@ RedFlag/
 
 ---
 
-## Key Design Decisions & Trade-Offs
-
-- **DuckDB SQL over pandas for rolling windows:** Faster, lower-memory execution on 1.85M rows and explicit, auditable SQL window definitions.
-- **LightGBM native categoricals:** Avoids high-cardinality one-hot explosion on `merchant` while preserving train-only category codes via `metadata.json`.
-- **Cost-sensitive threshold (`0.02` vs. `0.50`):** Aligns the classifier decision boundary with asymmetric financial risk rather than arbitrary probability defaults.
-- **Model baked into the Docker image:** Makes deployments immutable and self-contained (`image tag = model version`), simplifying rollbacks.
-- **`uv` lockfile + Docker layer caching:** Installs pinned dependencies (`--frozen --no-dev`) before copying app code so code edits rebuild in seconds.
-- **`python:3.12-slim` + `libgomp1`:** Smaller than full Python images while retaining `glibc` compatibility for `lightgbm`/`shap` wheels (unlike Alpine).
-
----
-
 ## Future Work
 
 - **Experiment tracking & tuning:** Add MLflow for run/artifact versioning and Optuna for hyperparameter search.
 - **Drift & performance monitoring:** Track input/prediction drift and delayed label performance with Evidently.
-- **Online feature store:** Compute real-time per-card rolling windows (`24h`, `30d`) in Redis or Feast instead of passing precomputed values in the request payload.
+- **Online feature store:** Compute real-time per-card rolling windows (`24h`, `30d`) in Redis or Feast to eliminate caller-side skew.
 - **Leaner, hardened container:** Move EDA/training packages (`duckdb`, `matplotlib`, `seaborn`, `scikit-learn`) out of serving dependencies and run as a non-root user.
-- **CI pipeline:** Add GitHub Actions to run `uv run pytest` and `docker build` on every pull request.
+- **CI pipeline:** Add GitHub Actions to run `uv run pytest`, `game` TypeScript/Vite checks, and `docker build` on every pull request.

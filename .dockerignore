@@ -23,6 +23,7 @@ game/
 personal files/
 
 # Docs/OS clutter
+docs/
 *.md
 Thumbs.db
 .DS_Store
