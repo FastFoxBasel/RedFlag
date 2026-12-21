@@ -1,0 +1,6 @@
+{
+  "name": "RedFlag 3D",
+  "description": "A 3D urban stealth heist game powered by your 15-feature RedFlag LightGBM fraud detection model.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -24,3 +24,7 @@ personal files/
 # Vscode stuff
 .vscode/
 .env/
+
+# RedFlag 3D game frontend
+game/node_modules/
+game/dist/

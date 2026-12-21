@@ -16,6 +16,7 @@ data/
 notebooks/
 tests/
 sql/
+game/
 .ipynb_checkpoints/
 
 # Private notes

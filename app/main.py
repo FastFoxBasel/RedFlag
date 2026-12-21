@@ -7,8 +7,14 @@
 import pandas as pd
 # Enables the lifespan context manager for one-time startup/shutdown logic
 from contextlib import asynccontextmanager
+# Cross-platform path handling for optional built game assets
+from pathlib import Path
 # FastAPI web framework for routing, validation, and automatic Swagger docs (/docs)
 from fastapi import FastAPI
+# Allow local Vite dev/preview origins to call the API during game development
+from fastapi.middleware.cors import CORSMiddleware
+# Serve the built RedFlag 3D frontend (game/dist) directly from FastAPI when present
+from fastapi.staticfiles import StaticFiles
 # Shared request/response contracts (validates inputs and outputs automatically)
 from app.schemas import HealthResponse, PredictionResponse, TransactionRequest
 # Reuse the exact artifact loader, feature formatter, and SHAP explainer from Phase 4
@@ -30,6 +36,21 @@ async def lifespan(app: FastAPI):
 
 # Create the FastAPI application; title and version appear in the /docs UI
 app = FastAPI(title="RedFlag Fraud Scoring API", version="0.1.0", lifespan=lifespan)
+
+# Allow local Vite dev and preview servers to talk to the API directly
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -69,3 +90,9 @@ def predict(payload: TransactionRequest) -> PredictionResponse:
         threshold=threshold,
         top_reasons=reasons,
     )
+
+
+# Mount built RedFlag 3D game assets AFTER API routes so /health, /predict, and /docs keep priority
+GAME_DIST_DIR = Path("game/dist")
+if GAME_DIST_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=GAME_DIST_DIR, html=True), name="game")
